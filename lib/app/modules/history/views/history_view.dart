@@ -5,6 +5,8 @@ import 'package:get/get.dart';
 import '../../../core/widgets/app_bottom_navigation.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../home/controllers/sticker_history_controller.dart';
+import '../../create/controllers/create_controller.dart';
+import '../../create/views/sticker_editor_view.dart';
 
 class HistoryView extends StatelessWidget {
   const HistoryView({super.key});
@@ -27,10 +29,25 @@ class HistoryView extends StatelessWidget {
           if (items.isEmpty) return _empty(history.selectedFilter.value);
           return ListView.separated(padding: const EdgeInsets.fromLTRB(16, 12, 16, 22), itemCount: items.length, separatorBuilder: (_, __) => const SizedBox(height: 10), itemBuilder: (context, index) {
             final entry = items[index];
-            return Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(17), border: Border.all(color: const Color(0xFFEAE8F1))), child: Row(children: [
-              ClipRRect(borderRadius: BorderRadius.circular(12), child: Container(width: 72, height: 72, color: Color(entry.sticker.color), child: _preview(entry.sticker.previewBytes, entry.sticker.imageUrl))),
-              const SizedBox(width: 12), Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(entry.sticker.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, color: AppTheme.ink)), const SizedBox(height: 6), Row(children: [Icon(history.actionIcon(entry.action), size: 15, color: entry.action == StickerHistoryAction.whatsapp ? const Color(0xFF25A45A) : AppTheme.purple), const SizedBox(width: 5), Expanded(child: Text(history.actionLabel(entry.action), style: const TextStyle(fontSize: 12, color: Color(0xFF777684))))]), const SizedBox(height: 4), Text(_date(entry.createdAt), style: const TextStyle(fontSize: 11, color: Color(0xFF9997A5)))])), IconButton(onPressed: () => history.removeEntry(entry), icon: const Icon(Icons.close_rounded, color: Color(0xFF92909D), size: 20))
-            ]));
+            final editableFetched = entry.sticker.giphyId != null && entry.sticker.originalUrl != null;
+            return InkWell(
+              borderRadius: BorderRadius.circular(17),
+              onTap: editableFetched ? () async {
+                final create = Get.isRegistered<CreateController>() ? Get.find<CreateController>() : Get.put(CreateController(), permanent: true);
+                final source = entry.sticker.originalUrl!;
+                const kind = 'gif'; // GIPHY source is retained as animated media for FFmpeg export.
+                final draft = await create.importFetchedSticker(sourceUrl: source, title: entry.sticker.label, kind: kind, previewBytes: entry.sticker.previewBytes);
+                if (draft == null) {
+                  Get.snackbar('Could not open sticker', 'The original animated media could not be downloaded. Check your connection and try again.');
+                  return;
+                }
+                Get.to(() => StickerEditorView(draft: draft));
+              } : null,
+              child: Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(17), border: Border.all(color: const Color(0xFFEAE8F1))), child: Row(children: [
+                ClipRRect(borderRadius: BorderRadius.circular(12), child: Container(width: 72, height: 72, color: Color(entry.sticker.color), child: _preview(entry.sticker.previewBytes, entry.sticker.imageUrl))),
+                const SizedBox(width: 12), Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(entry.sticker.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, color: AppTheme.ink)), const SizedBox(height: 6), Row(children: [Icon(history.actionIcon(entry.action), size: 15, color: entry.action == StickerHistoryAction.whatsapp ? const Color(0xFF25A45A) : AppTheme.purple), const SizedBox(width: 5), Expanded(child: Text(history.actionLabel(entry.action), style: const TextStyle(fontSize: 12, color: Color(0xFF777684))))]), const SizedBox(height: 4), Text(_date(entry.createdAt), style: const TextStyle(fontSize: 11, color: Color(0xFF9997A5))), if (editableFetched) const Text('Tap to edit', style: TextStyle(fontSize: 11, color: AppTheme.purple, fontWeight: FontWeight.w700))])), if (editableFetched) const Icon(Icons.edit_outlined, color: AppTheme.purple, size: 20), IconButton(onPressed: () => history.removeEntry(entry), icon: const Icon(Icons.close_rounded, color: Color(0xFF92909D), size: 20))
+              ])),
+            );
           });
         }))
       ]),

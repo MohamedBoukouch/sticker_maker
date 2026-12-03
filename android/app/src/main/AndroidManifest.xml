@@ -35,10 +35,15 @@
             android:name="flutterEmbedding"
             android:value="2" />
 
+         <!-- AdMob Application ID: must be inside application, outside activity -->
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="ca-app-pub-5650916439063125~8501918537" />
+
         <!-- Exposes the bundled sticker pack to WhatsApp (WhatsApp Sticker API). -->
         <provider
             android:name=".StickerContentProvider"
-            android:authorities="com.example.sticker_maker.stickercontentprovider"
+            android:authorities="aitdaoud.tasticker.application.stickercontentprovider"
             android:enabled="true"
             android:exported="true"
             android:readPermission="com.whatsapp.sticker.READ"

@@ -26,8 +26,7 @@ class FeaturedBanner extends GetView<HomeController> {
                     Image.network(
                       banner.$3,
                       fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) =>
-                          Container(color: AppTheme.purple),
+                      errorBuilder: (_, __, ___) => Container(color: AppTheme.purple),
                     ),
                     Container(
                       decoration: const BoxDecoration(

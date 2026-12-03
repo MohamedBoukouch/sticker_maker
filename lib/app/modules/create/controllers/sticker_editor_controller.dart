@@ -36,6 +36,8 @@ class StickerEditorController extends GetxController {
   final selectedLayerIndex = (-1).obs;
   final selectedLayerType = 'none'.obs;
   final isLoading = false.obs;
+  final importedSource = false.obs;
+  final importedSourceUrl = ''.obs;
   bool get hasMedia => mediaPath.value.isNotEmpty || imageBytes.value != null;
 
   Future<void> pickImage() async {
@@ -46,6 +48,8 @@ class StickerEditorController extends GetxController {
       imageBytes.value = await picked.readAsBytes();
       mediaPath.value = picked.path;
       mediaKind.value = 'image';
+      importedSource.value = false;
+      importedSourceUrl.value = '';
       textLayers.clear(); imageLayers.clear();
     } finally {
       isLoading.value = false;
@@ -58,7 +62,7 @@ class StickerEditorController extends GetxController {
       Get.snackbar('GIF selection', 'Choose a GIF file to use in animated sticker mode.', snackPosition: SnackPosition.BOTTOM);
       return;
     }
-    imageBytes.value = await picked.readAsBytes(); mediaPath.value = picked.path; mediaKind.value = 'gif';
+    imageBytes.value = await picked.readAsBytes(); mediaPath.value = picked.path; mediaKind.value = 'gif'; importedSource.value = false; importedSourceUrl.value = '';
     textLayers.clear(); imageLayers.clear();
   }
   Future<void> pickVideo() async {
@@ -66,7 +70,8 @@ class StickerEditorController extends GetxController {
     try {
       final picked = await picker.pickVideo(source: ImageSource.gallery, maxDuration: const Duration(seconds: 10));
       if (picked == null) return;
-      mediaPath.value = picked.path; imageBytes.value = null; mediaKind.value = 'video';
+      mediaPath.value = picked.path; imageBytes.value = null; mediaKind.value = 'video'; importedSource.value = false; importedSourceUrl.value = '';
+      importedSourceUrl.value = '';
       textLayers.clear(); imageLayers.clear();
     } finally {
       isLoading.value = false;
@@ -93,17 +98,22 @@ class StickerEditorController extends GetxController {
   void setImageAnimation(int index, String value) { if (index < 0 || index >= imageLayers.length) return; imageLayers[index].animation = value; imageLayers.refresh(); }
   void removeText(int index) { if (index < 0 || index >= textLayers.length) return; textLayers.removeAt(index); selectedLayerIndex.value = -1; }
   void removeImage(int index) { if (index < 0 || index >= imageLayers.length) return; imageLayers.removeAt(index); selectedLayerIndex.value = -1; }
-  void resetEditor() { borderEnabled.value = true; borderColor.value = const Color(0xFFB83C3C); borderWidth.value = 3.0; creationMode.value = 'Regular'; mediaKind.value = 'canvas'; mediaPath.value = ''; imageBytes.value = null; bgColor.value = const Color(0xFFFFFFFF); textLayers.clear(); imageLayers.clear(); selectedLayerIndex.value = -1; selectedLayerType.value = 'none'; }
+  void resetEditor() { importedSource.value = false; importedSourceUrl.value = ''; borderEnabled.value = true; borderColor.value = const Color(0xFFB83C3C); borderWidth.value = 3.0; creationMode.value = 'Regular'; mediaKind.value = 'canvas'; mediaPath.value = ''; imageBytes.value = null; bgColor.value = const Color(0xFFFFFFFF); textLayers.clear(); imageLayers.clear(); selectedLayerIndex.value = -1; selectedLayerType.value = 'none'; }
   Future<void> restoreDraft(Map<String, dynamic> payload) async {
     creationMode.value = payload['creationMode'] as String? ?? 'Regular';
     mediaKind.value = payload['mediaKind'] as String? ?? 'canvas';
     mediaPath.value = payload['mediaPath'] as String? ?? '';
+    importedSource.value = payload['importedSource'] as bool? ?? false;
+    importedSourceUrl.value = payload['sourceUrl'] as String? ?? '';
     bgColor.value = Color((payload['bgColor'] as int?) ?? 0xFFFFFFFF);
     borderEnabled.value = payload['borderEnabled'] as bool? ?? true;
     borderColor.value = Color((payload['borderColor'] as int?) ?? 0xFFB83C3C);
     borderWidth.value = (payload['borderWidth'] as num? ?? 3).toDouble().clamp(0.5, 12.0);
     final base = payload['baseImage'] as String?;
     imageBytes.value = base == null ? null : base64Decode(base);
+    if (base == null && importedSource.value && mediaKind.value != 'video' && mediaPath.value.isNotEmpty) {
+      try { imageBytes.value = await File(mediaPath.value).readAsBytes(); } catch (_) {}
+    }
     textLayers.clear(); imageLayers.clear();
     final texts = payload['texts'] as List<dynamic>? ?? [];
     for (final item in texts) {
@@ -117,9 +127,9 @@ class StickerEditorController extends GetxController {
     }
   }
   Map<String, dynamic> serializeDraft() => {
-    'creationMode': creationMode.value, 'mediaKind': mediaKind.value, 'mediaPath': mediaPath.value, 'bgColor': bgColor.value.value,
+    'creationMode': creationMode.value, 'mediaKind': mediaKind.value, 'mediaPath': mediaPath.value, 'importedSource': importedSource.value, 'sourceUrl': importedSourceUrl.value, 'bgColor': bgColor.value.value,
     'borderEnabled': borderEnabled.value, 'borderColor': borderColor.value.value, 'borderWidth': borderWidth.value,
-    'baseImage': imageBytes.value == null ? null : base64Encode(imageBytes.value!),
+    'baseImage': imageBytes.value == null || importedSource.value ? null : base64Encode(imageBytes.value!),
     'texts': textLayers.map((l) => {'text': l.text, 'color': l.color.value, 'size': l.size, 'dx': l.offset.dx, 'dy': l.offset.dy, 'animation': l.animation}).toList(),
     'images': imageLayers.map((l) => {'bytes': base64Encode(l.bytes), 'size': l.size, 'dx': l.offset.dx, 'dy': l.offset.dy, 'animation': l.animation}).toList(),
   };

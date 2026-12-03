@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:convert';
 import 'dart:ui' as ui;
 import 'dart:io';
 import 'dart:math' as math;
@@ -17,11 +18,13 @@ import '../../../core/theme/app_theme.dart';
 import '../controllers/create_controller.dart';
 import '../controllers/sticker_editor_controller.dart';
 import '../../home/controllers/sticker_history_controller.dart';
+import '../../../services/whatsapp_export_service.dart';
 
 class StickerEditorView extends StatefulWidget {
-  const StickerEditorView({super.key, this.draft, this.initialMode = 'Regular'});
+  const StickerEditorView({super.key, this.draft, this.initialMode = 'Regular', this.isCreated = false});
   final CreationItem? draft;
   final String initialMode;
+  final bool isCreated;
 
   @override
   State<StickerEditorView> createState() => _StickerEditorViewState();
@@ -33,6 +36,9 @@ class _StickerEditorViewState extends State<StickerEditorView>
   final editor = Get.put(StickerEditorController());
   final canvasKey = GlobalKey();
   VideoPlayerController? _video;
+  double _trimStartSeconds = 0;
+  double _trimEndSeconds = 10;
+  bool _exportedVideoHasAudio = false;
   Worker? _mediaPathWorker;
   late final AnimationController _anim;
   static const saveChannel = MethodChannel('stickerly/native_actions');
@@ -45,7 +51,17 @@ class _StickerEditorViewState extends State<StickerEditorView>
   void initState() {
     super.initState();
     if (widget.draft != null) {
-      editor.restoreDraft(widget.draft!.payload);
+      final payload = Map<String, dynamic>.from(widget.draft!.payload);
+      // Backward compatibility: older saved creations stored only a preview and source path.
+      if (payload.isEmpty) {
+        payload['creationMode'] = widget.draft!.kind == 'video' || widget.draft!.kind == 'gif' ? 'Animated' : 'Regular';
+        payload['mediaKind'] = widget.draft!.kind;
+        payload['mediaPath'] = widget.draft!.path;
+        if (widget.draft!.kind != 'video' && widget.draft!.previewBytes != null) {
+          payload['baseImage'] = base64Encode(widget.draft!.previewBytes!);
+        }
+      }
+      editor.restoreDraft(payload);
     } else {
       editor.resetEditor();
       editor.creationMode.value = widget.initialMode;
@@ -67,6 +83,9 @@ class _StickerEditorViewState extends State<StickerEditorView>
       _video = controller;
       try {
         await controller.initialize();
+        final totalSeconds = controller.value.duration.inMilliseconds / 1000.0;
+        _trimStartSeconds = 0;
+        _trimEndSeconds = totalSeconds.clamp(0.2, 10.0).toDouble();
         if (!mounted || !identical(_video, controller)) {
           await controller.dispose();
           return;
@@ -122,13 +141,16 @@ class _StickerEditorViewState extends State<StickerEditorView>
     final c = Get.isRegistered<CreateController>()
         ? Get.find<CreateController>()
         : Get.put(CreateController(), permanent: true);
-    c.addDraft(
-      path: path,
-      kind: editor.mediaKind.value,
-      title: 'Sticker draft',
-      previewBytes: preview,
-      payload: editor.serializeDraft(),
-    );
+    final payload = editor.serializeDraft();
+    if (widget.draft != null) {
+      if (widget.isCreated) {
+        c.updateCreated(original: widget.draft!, path: path, kind: editor.mediaKind.value, previewBytes: preview, payload: payload);
+      } else {
+        c.updateDraft(original: widget.draft!, path: path, kind: editor.mediaKind.value, previewBytes: preview, payload: payload);
+      }
+    } else {
+      c.addDraft(path: path, kind: editor.mediaKind.value, title: 'Sticker draft', previewBytes: preview, payload: payload);
+    }
   }
 
 
@@ -147,7 +169,14 @@ class _StickerEditorViewState extends State<StickerEditorView>
       final saved = await saveChannel.invokeMethod<bool>('saveSticker', {'bytes': bytes, 'label': 'Sticker'}) ?? false;
       if (saved) {
         if (Get.isRegistered<CreateController>()) {
-          Get.find<CreateController>().addCreated(path: editor.mediaPath.value, kind: editor.mediaKind.value, previewBytes: bytes);
+          final c = Get.find<CreateController>();
+          final path = editor.mediaPath.value.isNotEmpty ? editor.mediaPath.value : 'blank-canvas';
+          final payload = editor.serializeDraft();
+          if (widget.draft != null && widget.isCreated) {
+            c.updateCreated(original: widget.draft!, path: path, kind: editor.mediaKind.value, previewBytes: bytes, payload: payload);
+          } else {
+            c.addCreated(id: widget.draft?.id, path: path, kind: editor.mediaKind.value, previewBytes: bytes, payload: payload);
+          }
           if (Get.isRegistered<StickerHistoryController>()) {
             Get.find<StickerHistoryController>().recordGenerated(label: 'My sticker', previewBytes: bytes, kind: editor.mediaKind.value);
           }
@@ -196,8 +225,27 @@ class _StickerEditorViewState extends State<StickerEditorView>
       canPop: false,
       onPopInvokedWithResult: (didPop, result) async {
         if (didPop) return;
-        await _autoSave();
-        if (mounted) Navigator.of(context).pop();
+        final navigator = Navigator.of(context);
+        if (widget.draft == null) {
+          await _autoSave();
+          if (mounted) navigator.pop();
+          return;
+        }
+        final choice = await Get.dialog<String>(
+          AlertDialog(
+            title: const Text('Save your changes?'),
+            content: const Text('You are editing a saved sticker. Save your updates before leaving?'),
+            actions: [
+              TextButton(onPressed: () => Get.back(result: 'discard'), child: const Text('Discard changes')),
+              TextButton(onPressed: () => Get.back(result: 'cancel'), child: const Text('Keep editing')),
+              FilledButton(onPressed: () => Get.back(result: 'save'), child: const Text('Save changes')),
+            ],
+          ),
+          barrierDismissible: false,
+        );
+        if (!mounted || choice == null || choice == 'cancel') return;
+        if (choice == 'save') await _saveDraft();
+        if (mounted) navigator.pop();
       },
       child: Scaffold(
       backgroundColor: AppTheme.background,
@@ -251,15 +299,14 @@ class _StickerEditorViewState extends State<StickerEditorView>
         ? Get.find<CreateController>()
         : Get.put(CreateController(), permanent: true);
     final path = editor.mediaPath.value.isNotEmpty ? editor.mediaPath.value : 'blank-canvas';
-    c.addDraft(
-      path: path,
-      kind: editor.mediaKind.value,
-      title: 'Sticker draft',
-      previewBytes: bytes,
-      payload: editor.serializeDraft(),
-    );
-    if (bytes != null) {
-      c.addCreated(path: path, kind: editor.mediaKind.value, previewBytes: bytes);
+    final payload = editor.serializeDraft();
+    if (widget.draft != null && widget.isCreated) {
+      c.updateCreated(original: widget.draft!, path: path, kind: editor.mediaKind.value, previewBytes: bytes, payload: payload);
+    } else if (widget.draft != null) {
+      c.updateDraft(original: widget.draft!, path: path, kind: editor.mediaKind.value, previewBytes: bytes, payload: payload);
+    } else {
+      // New stickers are stored locally and shown in "My stickers".
+      c.addCreated(path: path, kind: editor.mediaKind.value, title: 'My sticker', previewBytes: bytes, payload: payload);
     }
   }
 
@@ -490,6 +537,9 @@ class _StickerEditorViewState extends State<StickerEditorView>
         final value = video.value;
         final durationMs = value.duration.inMilliseconds;
         final positionMs = value.position.inMilliseconds.clamp(0, durationMs > 0 ? durationMs : 1);
+        final maxTrimSeconds = math.max(0.2, math.min(10.0, durationMs / 1000.0)).toDouble();
+        final trimStart = _trimStartSeconds.clamp(0.0, maxTrimSeconds).toDouble();
+        final trimEnd = _trimEndSeconds.clamp(math.min(trimStart + 0.2, maxTrimSeconds), maxTrimSeconds).toDouble();
         return Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFE7E5EF))),
@@ -497,12 +547,26 @@ class _StickerEditorViewState extends State<StickerEditorView>
             Row(children: [
               IconButton(onPressed: () => value.isPlaying ? video.pause() : video.play(), icon: Icon(value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded, color: AppTheme.purple)),
               const SizedBox(width: 4),
-              Expanded(child: VideoProgressIndicator(video, allowScrubbing: true, colors: VideoProgressColors(playedColor: AppTheme.purple, bufferedColor: AppTheme.purple.withOpacity(.18), backgroundColor: const Color(0xFFE5E2ED)))),
+              Expanded(child: VideoProgressIndicator(video, allowScrubbing: true, colors: VideoProgressColors(playedColor: AppTheme.purple, bufferedColor: AppTheme.purple.withValues(alpha: .18), backgroundColor: const Color(0xFFE5E2ED)))),
               const SizedBox(width: 8),
               Text(_time(value.position), style: const TextStyle(fontSize: 11, color: AppTheme.ink)),
             ]),
             Slider(value: durationMs <= 0 ? 0 : positionMs.toDouble(), min: 0, max: durationMs <= 0 ? 1 : durationMs.toDouble(), onChanged: durationMs <= 0 ? null : (v) => video.seekTo(Duration(milliseconds: v.round()))),
-            const Align(alignment: Alignment.centerLeft, child: Text('Preview timeline • picker requests clips up to 10 seconds; trimming/export is not yet encoded.', style: TextStyle(fontSize: 11, color: Color(0xFF777586)))),
+            const Align(alignment: Alignment.centerLeft, child: Text('Choose the exact segment used by both the animated sticker and sound video (maximum 10 seconds).', style: TextStyle(fontSize: 11, color: Color(0xFF777586)))),
+            RangeSlider(
+              min: 0,
+              max: maxTrimSeconds,
+              divisions: math.max(1, (maxTrimSeconds * 10).round()).toInt(),
+              values: RangeValues(trimStart, trimEnd),
+              onChanged: (range) => setState(() {
+                _trimStartSeconds = range.start;
+                _trimEndSeconds = range.end;
+              }),
+            ),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              Text('Start ${_trimStartSeconds.toStringAsFixed(1)}s', style: const TextStyle(fontSize: 11, color: AppTheme.ink)),
+              Text('End ${_trimEndSeconds.toStringAsFixed(1)}s', style: const TextStyle(fontSize: 11, color: AppTheme.ink)),
+            ]),
           ]),
         );
       },
@@ -517,13 +581,18 @@ class _StickerEditorViewState extends State<StickerEditorView>
   }
 
 
-  Widget _mediaActions() => Row(children: [
-    Expanded(child: _actionButton('Photo', Icons.image_outlined, editor.pickImage)),
-    const SizedBox(width: 8),
-    Expanded(child: _actionButton('GIF', Icons.gif_box_outlined, editor.pickGif)),
-    const SizedBox(width: 8),
-    Expanded(child: _actionButton('Video (10s)', Icons.video_library_outlined, editor.pickVideo)),
-  ]);
+  Widget _mediaActions() => Obx(() {
+        final animated = editor.creationMode.value == 'Animated';
+        return Row(children: [
+          if (!animated) ...[
+            Expanded(child: _actionButton('Photo', Icons.image_outlined, editor.pickImage)),
+            const SizedBox(width: 8),
+          ],
+          Expanded(child: _actionButton('GIF', Icons.gif_box_outlined, editor.pickGif)),
+          const SizedBox(width: 8),
+          Expanded(child: _actionButton('Video (10s)', Icons.video_library_outlined, editor.pickVideo)),
+        ]);
+      });
 
   Widget _actionButton(String title, IconData icon, VoidCallback action) => OutlinedButton(
     onPressed: action,
@@ -534,7 +603,7 @@ class _StickerEditorViewState extends State<StickerEditorView>
 
   Widget _sectionTitle(String title, {Widget? trailing}) => Row(children: [
     Expanded(child: Text(title, style: const TextStyle(color: AppTheme.ink, fontWeight: FontWeight.w800, fontSize: 16))),
-    if (trailing != null) trailing,
+    if (trailing case Widget t) t,
   ]);
 
 
@@ -656,7 +725,6 @@ class _StickerEditorViewState extends State<StickerEditorView>
   );
 
   Future<void> _addToWhatsApp() async {
-    await _saveDraft();
     // Video/GIF media must be encoded to an animated WebP and added to the
     // animated pack, otherwise WhatsApp would show a static frame.
     if (editor.mediaKind.value == 'video' || editor.mediaKind.value == 'gif') {
@@ -665,41 +733,100 @@ class _StickerEditorViewState extends State<StickerEditorView>
     }
     final bytes = await _captureCanvas(pixelRatio: 3);
     if (bytes == null) return;
-    try {
-      final status = await saveChannel.invokeMethod<String>(
-            'addStickerBytesToWhatsApp',
-            {'bytes': bytes, 'label': 'Sticker'},
-          ) ??
-          'error';
-      final message = switch (status) {
-        'ok' => 'WhatsApp opened. Follow its supported sticker import steps; direct Favorites insertion is not guaranteed.',
-        'no_whatsapp' => 'WhatsApp is not installed on this device.',
-        'cancelled' => 'WhatsApp sticker import was cancelled.',
-        'busy' => 'Please wait for the current request.',
-        _ => 'Could not add the sticker. Please try again.',
-      };
-      Get.snackbar('Sticker', message, snackPosition: SnackPosition.BOTTOM);
-    } catch (_) {
-      Get.snackbar('Sticker', 'Could not add the sticker.',
-          snackPosition: SnackPosition.BOTTOM);
-    }
+    final status = await WhatsAppExportService.export(
+      registerSticker: () async => await saveChannel.invokeMethod<String>(
+        'addStickerBytesToWhatsApp',
+        {'bytes': bytes, 'label': 'Sticker'},
+      ) ?? 'error',
+    );
+    WhatsAppExportService.showResultMessage(status);
   }
 
-  Future<Uint8List?> _encodeAnimatedWebp(String input) async {
+  ({int frames, int durationMs})? _validateAnimatedWebpBytes(Uint8List bytes) {
+    if (bytes.length < 30 || bytes.length > 500 * 1024) return null;
+    if (String.fromCharCodes(bytes.sublist(0, 4)) != 'RIFF' ||
+        String.fromCharCodes(bytes.sublist(8, 12)) != 'WEBP') {
+      return null;
+    }
+
+    final data = ByteData.sublistView(bytes);
+    if (data.getUint32(4, Endian.little) + 8 != bytes.length) return null;
+    int u24(int offset) =>
+        bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
+
+    var offset = 12;
+    var hasExtendedHeader = false;
+    var hasAnimationChunk = false;
+    var animationFlag = false;
+    var minFrameDuration = 1 << 30;
+    var width = 0;
+    var height = 0;
+    var frames = 0;
+    var durationMs = 0;
+
+    while (offset + 8 <= bytes.length) {
+      final type = String.fromCharCodes(bytes.sublist(offset, offset + 4));
+      final chunkSize = data.getUint32(offset + 4, Endian.little);
+      final chunkData = offset + 8;
+      if (chunkSize > bytes.length || chunkData + chunkSize > bytes.length) {
+        return null;
+      }
+      if (type == 'VP8X') {
+        if (chunkSize < 10) return null;
+        hasExtendedHeader = true;
+        animationFlag = (bytes[chunkData] & 0x02) != 0;
+        width = u24(chunkData + 4) + 1;
+        height = u24(chunkData + 7) + 1;
+      } else if (type == 'ANIM') {
+        hasAnimationChunk = true;
+      } else if (type == 'ANMF') {
+        if (chunkSize < 16) return null;
+        frames++;
+        final frameDuration = u24(chunkData + 12);
+        durationMs += frameDuration;
+        if (frameDuration < minFrameDuration) minFrameDuration = frameDuration;
+      }
+      offset = chunkData + chunkSize + (chunkSize.isOdd ? 1 : 0);
+    }
+
+    if (!hasExtendedHeader ||
+        !hasAnimationChunk ||
+        !animationFlag ||
+        frames < 2 ||
+        minFrameDuration < 8 ||
+        width != 512 ||
+        height != 512 ||
+        durationMs <= 0 ||
+        durationMs > 10000) {
+      return null;
+    }
+    return (frames: frames, durationMs: durationMs);
+  }
+
+  Future<Uint8List?> _encodeAnimatedWebp(String input, {required double startSeconds, required double endSeconds}) async {
     final dir = await getTemporaryDirectory();
-    final out = File('${dir.path}/sticker_${DateTime.now().millisecondsSinceEpoch}.webp');
+    final out = File('${dir.path}/tasticker_${DateTime.now().microsecondsSinceEpoch}.webp');
     final logFile = File('${dir.path}/ffmpeg_last_log.txt');
-    Future<bool> run(int quality, int seconds) async {
+
+    Future<bool> run({
+      required int quality,
+      required int fps,
+    }) async {
       final args = <String>[
-        '-y', '-threads', '1', '-i', input,
-        '-t', '$seconds',
+        '-y',
+        '-threads', '1',
+        '-i', input,
+        '-ss', startSeconds.toStringAsFixed(3),
+        '-t', (endSeconds - startSeconds).toStringAsFixed(3),
         '-vf',
-        'fps=15,scale=512:512:force_original_aspect_ratio=decrease,'
-            'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black',
-        '-c:v', 'libwebp',
-        '-q:v', '$quality',
-        '-loop', '0',
+        'fps=$fps,scale=512:512:force_original_aspect_ratio=decrease,'
+            'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva420p',
         '-an',
+        '-c:v', 'libwebp_anim',
+        '-lossless', '0',
+        '-quality', '$quality',
+        '-loop', '0',
+        '-vsync', '0',
         out.path,
       ];
       try {
@@ -708,29 +835,47 @@ class _StickerEditorViewState extends State<StickerEditorView>
         final state = await session.getState();
         final fail = await session.getFailStackTrace();
         final logs = await session.getAllLogsAsString();
-        try {
-          await logFile.writeAsString('rc=$rc\nstate=$state\nfail=$fail\nargs=${args.join(' ')}\n$logs');
-        } catch (_) {}
-        debugPrint('FFMPEG rc=$rc state=$state fail=$fail');
-        return rc != null && rc.isValueSuccess();
+        await logFile.writeAsString(
+          'rc=$rc\nstate=$state\nfail=$fail\nargs=${args.join(' ')}\n$logs',
+        );
+        return rc != null && rc.isValueSuccess() && await out.exists();
       } catch (e) {
         try {
-          await logFile.writeAsString('EXCEPTION $e\nargs=${args.join(' ')}');
+          await logFile.writeAsString('EXCEPTION $e');
         } catch (_) {}
         return false;
       }
     }
 
     try {
-      if (!await run(55, 8)) return null;
-      var bytes = await out.readAsBytes();
-      // WhatsApp animated stickers must be < 500 KB.
-      if (bytes.length > 500 * 1024) {
-        if (!await run(35, 6)) return null;
-        bytes = await out.readAsBytes();
+      // Retry with lower quality/frame rate, never with a shorter clip.
+      final attempts = <({int quality, int fps})>[
+        (quality: 55, fps: 15),
+        (quality: 42, fps: 12),
+        (quality: 30, fps: 10),
+      ];
+      for (final attempt in attempts) {
+        if (await out.exists()) await out.delete();
+        final ok = await run(quality: attempt.quality, fps: attempt.fps);
+        if (!ok) continue;
+
+        final length = await out.length();
+        if (length == 0 || length > 500 * 1024) continue;
+
+        final header = await out.open();
+        final prefix = await header.read(12);
+        await header.close();
+        if (prefix.length != 12 ||
+            String.fromCharCodes(prefix.sublist(0, 4)) != 'RIFF' ||
+            String.fromCharCodes(prefix.sublist(8, 12)) != 'WEBP') {
+          continue;
+        }
+
+        final bytes = await out.readAsBytes();
+        if (_validateAnimatedWebpBytes(bytes) == null) continue;
+        return bytes;
       }
-      if (bytes.length > 500 * 1024) return null;
-      return bytes;
+      return null;
     } catch (_) {
       return null;
     } finally {
@@ -742,22 +887,62 @@ class _StickerEditorViewState extends State<StickerEditorView>
     }
   }
 
-  Future<({int frames, int durationMs})?> _validateAnimatedWebp(String path) async {
+  Future<File?> _exportSoundEnabledMp4(
+    String input, {
+    required double startSeconds,
+    required double endSeconds,
+  }) async {
+    final durationSeconds = endSeconds - startSeconds;
+    if (startSeconds < 0 || durationSeconds <= 0 || durationSeconds > 10.01) {
+      Get.snackbar('Invalid trim range', 'Choose a video segment between 0 and 10 seconds.');
+      return null;
+    }
+    final sourceProbe = await FFprobeKit.getMediaInformation(input);
+    final sourceInfo = sourceProbe.getMediaInformation();
+    final sourceReturnCode = await sourceProbe.getReturnCode();
+    if (sourceReturnCode == null || !sourceReturnCode.isValueSuccess() || sourceInfo == null) {
+      Get.snackbar('Video inspection failed', 'TASticker could not inspect the selected video before exporting.');
+      return null;
+    }
+    final sourceHasAudio = sourceInfo.getStreams().any((stream) => stream.getType() == 'audio');
+    _exportedVideoHasAudio = false;
+    final dir = await getTemporaryDirectory();
+    final output = File('${dir.path}/tasticker_sound_${DateTime.now().microsecondsSinceEpoch}.mp4');
+    final args = <String>[
+      '-y', '-threads', '2', '-i', input,
+      '-ss', startSeconds.toStringAsFixed(3),
+      '-t', durationSeconds.toStringAsFixed(3),
+      '-map', '0:v:0', '-map', '0:a?',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+      '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', '+faststart', output.path,
+    ];
     try {
-      final framesSession = await FFprobeKit.executeWithArgumentsAsync(<String>[
-        '-v', 'error', '-select_streams', 'v:0', '-count_frames',
-        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', path,
-      ]);
-      final framesText = (await framesSession.getOutput())?.trim() ?? '';
-      final frames = int.tryParse(framesText.split('\n').first.trim()) ?? 0;
-
-      final durationSession = await FFprobeKit.executeWithArgumentsAsync(<String>[
-        '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path,
-      ]);
-      final durationText = (await durationSession.getOutput())?.trim() ?? '';
-      final seconds = double.tryParse(durationText.split('\n').first.trim()) ?? 0;
-      return (frames: frames, durationMs: (seconds * 1000).round());
-    } catch (_) {
+      final session = await FFmpegKit.executeWithArguments(args);
+      final rc = await session.getReturnCode();
+      if (rc == null || !rc.isValueSuccess() || !await output.exists() || await output.length() == 0) {
+        final logs = await session.getAllLogsAsString();
+        final lines = (logs ?? '').split('\n').where((line) => line.trim().isNotEmpty).toList();
+        throw StateError(lines.isEmpty ? 'FFmpeg MP4 export failed' : lines.last);
+      }
+      // Confirm the MP4 container has a video stream before reporting success.
+      final outputProbe = await FFprobeKit.getMediaInformation(output.path);
+      final outputInfo = outputProbe.getMediaInformation();
+      final outputCode = await outputProbe.getReturnCode();
+      if (outputCode == null || !outputCode.isValueSuccess() || outputInfo == null) {
+        throw StateError('The exported MP4 failed media validation.');
+      }
+      final outputHasVideo = outputInfo.getStreams().any((stream) => stream.getType() == 'video');
+      final outputHasAudio = outputInfo.getStreams().any((stream) => stream.getType() == 'audio');
+      if (!outputHasVideo) throw StateError('The exported MP4 has no video stream.');
+      if (sourceHasAudio && !outputHasAudio) {
+        throw StateError('The source contains audio, but the exported MP4 does not.');
+      }
+      _exportedVideoHasAudio = sourceHasAudio && outputHasAudio;
+      return output;
+    } catch (error) {
+      if (await output.exists()) await output.delete();
+      Get.snackbar('Video export failed', 'The animated WebP may still be available, but the sound video could not be prepared: $error', snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 7));
       return null;
     }
   }
@@ -768,8 +953,17 @@ class _StickerEditorViewState extends State<StickerEditorView>
       Get.snackbar('Sticker', 'Pick a video or GIF first.', snackPosition: SnackPosition.BOTTOM);
       return;
     }
-    Get.snackbar('Sticker', 'Encoding animated sticker…', snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 2));
-    final bytes = await _encodeAnimatedWebp(path);
+    Get.snackbar(
+      'Sticker',
+      'Encoding and validating animated WebP…',
+      snackPosition: SnackPosition.BOTTOM,
+      duration: const Duration(seconds: 2),
+    );
+
+    final isVideoSource = editor.mediaKind.value == 'video';
+    final startSeconds = isVideoSource ? _trimStartSeconds : 0.0;
+    final endSeconds = isVideoSource ? _trimEndSeconds : 10.0;
+    final bytes = await _encodeAnimatedWebp(path, startSeconds: startSeconds, endSeconds: endSeconds);
     if (bytes == null) {
       String reason = '';
       try {
@@ -781,23 +975,40 @@ class _StickerEditorViewState extends State<StickerEditorView>
           if (reason.length > 180) reason = reason.substring(reason.length - 180);
         }
       } catch (_) {}
-      Get.snackbar('Sticker', 'Encode failed. ${reason.isEmpty ? 'No static fallback used.' : reason}', snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 8));
+      Get.snackbar(
+        'Animated export failed',
+        'The generated WebP did not pass animation validation. No static fallback was exported. ${reason.isEmpty ? '' : reason}',
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 8),
+      );
       return;
     }
-    final info = await _validateAnimatedWebp(path);
-    final frames = info?.frames ?? 0;
-    if (frames < 2) {
-      Get.snackbar('Sticker', 'Validation failed: the generated file has $frames frame(s), not an animation.', snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 5));
+
+    // Validate the exact generated bytes, not the source video/GIF.
+    final info = _validateAnimatedWebpBytes(bytes);
+    if (info == null || info.frames < 2 || info.durationMs <= 0 || info.durationMs > 10000) {
+      Get.snackbar(
+        'Validation failed',
+        'The generated file is not a valid multi-frame 512×512 animated WebP. Nothing was exported.',
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 6),
+      );
       return;
     }
+    if (!mounted) return;
+    final soundVideo = editor.mediaKind.value == 'video'
+        ? await _exportSoundEnabledMp4(path, startSeconds: startSeconds, endSeconds: endSeconds)
+        : null;
     if (!mounted) return;
     Get.bottomSheet(
       _AnimatedStickerResult(
         bytes: bytes,
         sourcePath: path,
+        soundVideoPath: soundVideo?.path,
+        soundHasAudio: _exportedVideoHasAudio,
         kind: editor.mediaKind.value,
-        frames: frames,
-        durationMs: info?.durationMs ?? 0,
+        frames: info.frames,
+        durationMs: info.durationMs,
       ),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
@@ -848,12 +1059,12 @@ class _StickerEditorViewState extends State<StickerEditorView>
         width: 54,
         height: 50,
         child: OutlinedButton(
-          onPressed: _downloadSticker,
+          onPressed: _exportSticker,
           style: OutlinedButton.styleFrom(
             padding: EdgeInsets.zero,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
-          child: const Icon(Icons.download_rounded, color: Color(0xFF25D366)),
+          child: const Icon(Icons.save_rounded, color: Color(0xFF25D366)),
         ),
       ),
     ]),
@@ -938,12 +1149,16 @@ class _AnimatedStickerResult extends StatefulWidget {
   const _AnimatedStickerResult({
     required this.bytes,
     required this.sourcePath,
+    this.soundVideoPath,
+    this.soundHasAudio = false,
     required this.kind,
     required this.frames,
     required this.durationMs,
   });
   final Uint8List bytes;
   final String sourcePath;
+  final String? soundVideoPath;
+  final bool soundHasAudio;
   final String kind;
   final int frames;
   final int durationMs;
@@ -954,26 +1169,33 @@ class _AnimatedStickerResult extends StatefulWidget {
 
 class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
   static const _channel = MethodChannel('stickerly/native_actions');
-  VideoPlayerController? _video;
   bool _busy = false;
+  bool _previewPlaying = true;
+  VideoPlayerController? _soundVideo;
+  int _collectionCount = 0;
 
   @override
   void initState() {
     super.initState();
-    if (widget.kind == 'video') {
-      _video = VideoPlayerController.file(File(widget.sourcePath))
-        ..initialize().then((_) {
-          if (!mounted) return;
-          _video!.setLooping(true);
-          _video!.play();
-          setState(() {});
-        });
+    _refreshCollectionCount();
+    final path = widget.soundVideoPath;
+    if (path != null) {
+      _soundVideo = VideoPlayerController.file(File(path))..initialize().then((_) { if (mounted) setState(() {}); });
+    }
+  }
+
+  Future<void> _refreshCollectionCount() async {
+    try {
+      final count = await _channel.invokeMethod<int>('getAnimatedStickerCollectionCount') ?? 0;
+      if (mounted) setState(() => _collectionCount = count);
+    } catch (_) {
+      if (mounted) setState(() => _collectionCount = 0);
     }
   }
 
   @override
   void dispose() {
-    _video?.dispose();
+    _soundVideo?.dispose();
     super.dispose();
   }
 
@@ -988,24 +1210,19 @@ class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
   }
 
   Future<void> _addToWhatsApp() async {
+    if (_busy || WhatsAppExportService.isBusy) return;
     setState(() => _busy = true);
     try {
-      final status = await _channel.invokeMethod<String>(
-            'addAnimatedStickerBytesToWhatsApp',
-            {'bytes': widget.bytes, 'label': 'Sticker'},
-          ) ??
-          'error';
-      final message = switch (status) {
-        'ok' => 'Animated sticker added. It will play as a video in WhatsApp.',
-        'no_whatsapp' => 'WhatsApp is not installed on this device.',
-        'cancelled' => 'WhatsApp sticker import was cancelled.',
-        'busy' => 'Please wait for the current request.',
-        _ => 'Could not add the animated sticker. Please try again.',
-      };
-      Get.snackbar('Sticker', message, snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 4));
-      if (status == 'ok' || status.startsWith('error:')) Get.back();
-    } catch (_) {
-      Get.snackbar('Sticker', 'Could not add the animated sticker.', snackPosition: SnackPosition.BOTTOM);
+      final status = await WhatsAppExportService.export(
+        loadingTitle: 'Preparing your animated sticker...',
+        registerSticker: () async => await _channel.invokeMethod<String>(
+          'addAnimatedStickerBytesToWhatsApp',
+          {'bytes': widget.bytes, 'label': 'Sticker'},
+        ) ?? 'error',
+      );
+      await _refreshCollectionCount();
+      WhatsAppExportService.showResultMessage(status);
+      if (status == 'ok' && mounted) Get.back();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -1014,12 +1231,19 @@ class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
   Future<void> _save() async {
     setState(() => _busy = true);
     try {
-      final ok = await _channel.invokeMethod<bool>(
-            'saveAnimatedSticker',
-            {'bytes': widget.bytes, 'label': 'Sticker'},
-          ) ??
-          false;
-      Get.snackbar('Sticker', ok ? 'Saved animated WebP to Downloads/Stickerly.' : 'Could not save the sticker.', snackPosition: SnackPosition.BOTTOM);
+      final response = await _channel.invokeMapMethod<String, dynamic>(
+        'saveAnimatedStickerToCollection',
+        {'bytes': widget.bytes},
+      );
+      final ok = response?['saved'] == true;
+      final count = response?['count'] as int? ?? _collectionCount;
+      if (mounted) setState(() => _collectionCount = count);
+      Get.snackbar(
+        'Animated sticker collection',
+        ok ? 'Saved. Collection: $count / 30. WhatsApp import unlocks at 3 stickers.' : (response?['error']?.toString() ?? 'Could not save the sticker.'),
+        snackPosition: SnackPosition.BOTTOM,
+        duration: const Duration(seconds: 4),
+      );
     } catch (_) {
       Get.snackbar('Sticker', 'Could not save the sticker.', snackPosition: SnackPosition.BOTTOM);
     } finally {
@@ -1031,16 +1255,76 @@ class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
     final dir = await getTemporaryDirectory();
     final f = File('${dir.path}/sticker_share_${DateTime.now().millisecondsSinceEpoch}.webp');
     await f.writeAsBytes(widget.bytes);
-    await Share.shareXFiles([XFile(f.path)], text: 'Animated sticker');
+    await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], text: 'Animated sticker'));
+  }
+
+  Future<void> _prepareSoundStickerInWhatsApp() async {
+    final path = widget.soundVideoPath;
+    if (path == null || !await File(path).exists()) {
+      Get.snackbar('Video unavailable', 'The sound-enabled MP4 was not exported.');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final saved = await _channel.invokeMapMethod<String, dynamic>(
+        'saveVideoToGallery',
+        {'path': path, 'displayName': 'TASticker_sound_${DateTime.now().millisecondsSinceEpoch}.mp4'},
+      );
+      if (saved?['saved'] != true) {
+        throw StateError(saved?['error']?.toString() ?? 'Could not save video to the gallery.');
+      }
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Video ready for WhatsApp'),
+          content: Text(
+            'Saved to Movies/TASticker as ${saved?['displayName'] ?? 'a video file'}.\n\n'
+            '1. Open WhatsApp and enter a chat.\n'
+            '2. Open the sticker panel and look for Create / +.\n'
+            '3. If your WhatsApp version offers video stickers, choose this saved video.\n'
+            '4. Enable the sound option and choose original audio if shown.\n'
+            '5. Preview and send from WhatsApp.\n\n'
+            'This native option is account/version dependent. If Create or the sound option is missing, update WhatsApp and try again later.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Later')),
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.pop(dialogContext);
+                try {
+                  final opened = await _channel.invokeMethod<bool>('openWhatsApp') ?? false;
+                  if (!opened && mounted) Get.snackbar('WhatsApp not found', 'Install WhatsApp or WhatsApp Business to continue.');
+                } on PlatformException catch (e) {
+                  if (mounted) Get.snackbar('Could not open WhatsApp', e.message ?? 'Try opening WhatsApp manually.');
+                }
+              },
+              icon: const Icon(Icons.chat),
+              label: const Text('Open WhatsApp'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      Get.snackbar('Could not prepare video', error.toString(), snackPosition: SnackPosition.BOTTOM, duration: const Duration(seconds: 5));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final preview = widget.kind == 'video'
-        ? (_video != null && _video!.value.isInitialized
-            ? AspectRatio(aspectRatio: 1, child: VideoPlayer(_video!))
-            : const Center(child: CircularProgressIndicator()))
-        : Image.file(File(widget.sourcePath), fit: BoxFit.contain, height: 220);
+    final preview = TickerMode(
+      enabled: _previewPlaying,
+      child: Image.memory(
+        widget.bytes,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => const Center(
+          child: Text('Generated animation preview could not be decoded'),
+        ),
+      ),
+    );
     return Container(
       decoration: const BoxDecoration(color: Colors.white, borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       padding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
@@ -1049,7 +1333,15 @@ class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
           const Text('Animated sticker ready', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18, color: AppTheme.ink)),
           const SizedBox(height: 12),
           ClipRRect(borderRadius: BorderRadius.circular(16), child: Container(height: 220, color: const Color(0xFFF2F1F7), child: Center(child: preview))),
-          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => setState(() => _previewPlaying = !_previewPlaying),
+              icon: Icon(_previewPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded),
+              label: Text(_previewPlaying ? 'Pause preview' : 'Play preview'),
+            ),
+          ),
+          const SizedBox(height: 4),
           Row(children: [
             _chip(Icons.movie_filter_outlined, '${widget.frames} frames'),
             const SizedBox(width: 8),
@@ -1058,19 +1350,42 @@ class _AnimatedStickerResultState extends State<_AnimatedStickerResult> {
             _chip(Icons.sd_storage_outlined, _sizeLabel),
           ]),
           const SizedBox(height: 8),
-          const Text('Validated animated WebP • 512×512 • silent (no audio)', style: TextStyle(color: Color(0xFF777586), fontSize: 12)),
-          const SizedBox(height: 16),
+          const Text('WhatsApp sticker: animated WebP • 512×512 • silent (no audio)', style: TextStyle(color: Color(0xFF777586), fontSize: 12)),
+          if (widget.soundVideoPath != null) ...[
+            const SizedBox(height: 14),
+            const Text('Original video with sound', style: TextStyle(fontWeight: FontWeight.w800, color: AppTheme.ink)),
+            const SizedBox(height: 8),
+            if (_soundVideo?.value.isInitialized == true)
+              ClipRRect(borderRadius: BorderRadius.circular(14), child: AspectRatio(aspectRatio: _soundVideo!.value.aspectRatio, child: VideoPlayer(_soundVideo!)))
+            else
+              const SizedBox(height: 72, child: Center(child: CircularProgressIndicator())),
+            Row(children: [
+              IconButton(onPressed: _soundVideo?.value.isInitialized == true ? () { setState(() { _soundVideo!.value.isPlaying ? _soundVideo!.pause() : _soundVideo!.play(); }); } : null, icon: Icon(_soundVideo?.value.isPlaying == true ? Icons.pause_circle : Icons.play_circle, color: AppTheme.purple)),
+              Expanded(child: Text(widget.soundHasAudio ? 'MP4 • original audio preserved' : 'MP4 • source has no audio track', style: const TextStyle(fontSize: 11))),
+            ]),
+            FilledButton.icon(
+              onPressed: _busy ? null : _prepareSoundStickerInWhatsApp,
+              icon: const Icon(Icons.graphic_eq_rounded),
+              label: const Text('Prepare sound sticker in WhatsApp'),
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF25D366), minimumSize: const Size(0, 48)),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Text('Animated stickers saved: $_collectionCount', style: const TextStyle(color: AppTheme.ink, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          const Text('Save stickers individually at any time. WhatsApp packs require 3–30 valid stickers.', style: TextStyle(color: Color(0xFF777586), fontSize: 11)),
+          const SizedBox(height: 12),
           FilledButton.icon(
-            onPressed: _busy ? null : _addToWhatsApp,
+            onPressed: (_busy || _collectionCount < 3) ? null : _addToWhatsApp,
             icon: const Icon(Icons.chat_rounded),
-            label: const Text('Add to WhatsApp'),
+            label: Text(_collectionCount < 3 ? 'WhatsApp needs ${3 - _collectionCount} more' : 'Add to WhatsApp'),
             style: FilledButton.styleFrom(backgroundColor: const Color(0xFF25D366), minimumSize: const Size(0, 50)),
           ),
           const SizedBox(height: 10),
           Row(children: [
-            Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _save, icon: const Icon(Icons.download_rounded), label: const Text('Save'))),
+            Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _save, icon: const Icon(Icons.bookmark_add_outlined), label: const Text('Save to collection'))),
             const SizedBox(width: 10),
-            Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _share, icon: const Icon(Icons.share_rounded), label: const Text('Share'))),
+            Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _share, icon: const Icon(Icons.share_rounded), label: const Text('Share WebP'))),
           ]),
         ]),
       ),

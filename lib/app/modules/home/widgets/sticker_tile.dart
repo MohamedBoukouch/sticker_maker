@@ -1,78 +1,85 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/sticker_history_controller.dart';
+import '../controllers/giphy_sticker_controller.dart';
 import '../models/sticker_model.dart';
+import '../../../services/whatsapp_export_service.dart';
 
-class StickerTile extends StatelessWidget {
+class StickerTile extends StatefulWidget {
   const StickerTile({super.key, required this.sticker, this.size = 88});
   final StickerModel sticker;
   final double size;
 
   @override
+  State<StickerTile> createState() => _StickerTileState();
+}
+
+class _StickerTileState extends State<StickerTile> {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _trackView();
+  }
+
+  @override
+  void didUpdateWidget(covariant StickerTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sticker.giphyId != widget.sticker.giphyId) _trackView();
+  }
+
+  void _trackView() {
+    final id = widget.sticker.giphyId;
+    if (id == null || !Get.isRegistered<GiphyStickerController>()) return;
+    final controller = Get.find<GiphyStickerController>();
+    final match = controller.findById(id);
+    if (match != null) controller.trackVisible(match);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final history = Get.find<StickerHistoryController>();
+    final sticker = widget.sticker;
     return SizedBox(
-      width: size,
-      height: size,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(15),
-              onTap: () => showStickerActions(context, sticker),
-              child: Container(
-                clipBehavior: Clip.antiAlias,
-                decoration: BoxDecoration(
-                  color: Color(sticker.color),
-                  borderRadius: BorderRadius.circular(15),
-                ),
-                child: Image.network(
-                  sticker.imageUrl,
-                  fit: BoxFit.contain,
-                  loadingBuilder: (_, child, progress) => progress == null
-                      ? child
-                      : const Center(
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                        ),
-                  errorBuilder: (_, __, ___) =>
-                      const Icon(Icons.broken_image_outlined,
-                          color: Colors.black26),
-                ),
+      width: widget.size,
+      height: widget.size,
+      child: Stack(children: [
+        Positioned.fill(
+          child: InkWell(
+            borderRadius: BorderRadius.circular(15),
+            onTap: () {
+              if (sticker.giphyId != null && Get.isRegistered<GiphyStickerController>()) {
+                final c = Get.find<GiphyStickerController>();
+                final match = c.findById(sticker.giphyId);
+                if (match != null) c.trackTap(match);
+              }
+              showStickerActions(context, sticker);
+            },
+            child: Container(
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(color: Color(sticker.color), borderRadius: BorderRadius.circular(15)),
+              child: Image.network(
+                sticker.imageUrl,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                loadingBuilder: (_, child, progress) => progress == null ? child : const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+                errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined, color: Colors.black26),
               ),
             ),
           ),
-          Positioned(
-            right: 3,
-            top: 3,
-            child: Obx(
-              () => Material(
-                color: Colors.white.withOpacity(.92),
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: () => history.toggleSave(sticker),
-                  child: Padding(
-                    padding: const EdgeInsets.all(5),
-                    child: Icon(
-                      history.isSaved(sticker)
-                          ? Icons.bookmark_rounded
-                          : Icons.bookmark_border_rounded,
-                      size: 16,
-                      color: history.isSaved(sticker)
-                          ? const Color(0xFF7357F5)
-                          : Colors.black54,
-                    ),
-                  ),
-                ),
-              ),
+        ),
+        Positioned(right: 3, top: 3, child: Obx(() => Material(
+          color: Colors.white.withOpacity(.92),
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: () => history.toggleSave(sticker),
+            child: Padding(
+              padding: const EdgeInsets.all(5),
+              child: Icon(history.isSaved(sticker) ? Icons.bookmark_rounded : Icons.bookmark_border_rounded, size: 16, color: history.isSaved(sticker) ? const Color(0xFF7357F5) : Colors.black54),
             ),
           ),
-        ],
-      ),
+        ))),
+      ]),
     );
   }
 }
@@ -143,25 +150,16 @@ void showStickerActions(BuildContext context, StickerModel sticker) {
                 child: FilledButton.icon(
                   onPressed: () async {
                     Navigator.pop(sheetContext);
-                    final status = await history.addToWhatsApp(sticker);
+                    final status = await WhatsAppExportService.export(
+                      registerSticker: () => history.addToWhatsApp(sticker),
+                    );
+                    if (status == 'ok' && sticker.giphyId != null && Get.isRegistered<GiphyStickerController>()) {
+                      final c = Get.find<GiphyStickerController>();
+                      final match = c.findById(sticker.giphyId);
+                      if (match != null) c.trackSend(match);
+                    }
                     if (!context.mounted) return;
-                    final message = switch (status) {
-                      'ok' =>
-                        'Opening WhatsApp — add the pack to your stickers.',
-                      'no_whatsapp' =>
-                        'WhatsApp is not installed on this device.',
-                      'ios' =>
-                        'WhatsApp sticker packs are Android only.',
-                      'not_installed' =>
-                        'Native sticker support is missing — fully rebuild the app (not hot reload).',
-                      'cancelled' => 'Add sticker pack cancelled.',
-                      'busy' => 'Please wait for the current request.',
-                      'error:download' =>
-                        'Could not download the sticker. Check your connection and try again.',
-                      _ => 'Could not open WhatsApp. Please try again.',
-                    };
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text(message)));
+                    WhatsAppExportService.showResultMessage(status);
                   },
                   icon: const Icon(Icons.chat_rounded, size: 18),
                   label: const Text('WhatsApp', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),

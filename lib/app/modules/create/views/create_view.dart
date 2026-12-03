@@ -5,6 +5,8 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_bottom_navigation.dart';
 import '../controllers/create_controller.dart';
 import 'sticker_editor_view.dart';
+import '../../home/controllers/sticker_history_controller.dart';
+import '../../home/models/sticker_model.dart';
 
 class CreateView extends GetView<CreateController> {
   const CreateView({super.key});
@@ -40,7 +42,6 @@ class CreateView extends GetView<CreateController> {
     children: [
       Row(children: [
         const Expanded(child: Text('Create sticker', style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800, color: AppTheme.ink))),
-        IconButton(onPressed: () => controller.activeTab.value = 1, icon: const Icon(Icons.history_rounded, color: AppTheme.ink), tooltip: 'Drafts'),
       ]),
       const SizedBox(height: 12),
       _modeSelector(),
@@ -108,20 +109,60 @@ class CreateView extends GetView<CreateController> {
     ]),
   );
 
-  Widget _createdGrid() => Obx(() {
-        if (controller.created.isEmpty) {
-          return _card(const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text('No stickers yet. Create one and it will appear here.',
-                style: TextStyle(color: Color(0xFF858392), fontSize: 13)),
-          ));
-        }
-        return Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: controller.created.map((e) => _createdTile(e)).toList(),
-        );
-      });
+  Widget _createdGrid() {
+    final history = Get.find<StickerHistoryController>();
+    return Obx(() {
+      final fetched = history.entries
+          .where((entry) => entry.action == StickerHistoryAction.saved && entry.sticker.giphyId != null)
+          .map((entry) => entry.sticker)
+          .toList();
+      if (controller.created.isEmpty && fetched.isEmpty) {
+        return _card(const Padding(
+          padding: EdgeInsets.all(16),
+          child: Text('No stickers yet. Create or save a sticker and it will appear here.',
+              style: TextStyle(color: Color(0xFF858392), fontSize: 13)),
+        ));
+      }
+      return Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        children: [
+          ...controller.created.map(_createdTile),
+          ...fetched.map(_fetchedTile),
+        ],
+      );
+    });
+  }
+
+  Widget _fetchedTile(StickerModel sticker) => InkWell(
+    borderRadius: BorderRadius.circular(14),
+    onTap: () async {
+      final source = sticker.originalUrl;
+      if (source == null || source.isEmpty) {
+        Get.snackbar('Cannot edit sticker', 'The original media source is unavailable.');
+        return;
+      }
+      final lower = source.toLowerCase().split('?').first;
+      final draft = await controller.importFetchedSticker(
+        sourceUrl: source,
+        title: sticker.label,
+        kind: lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') ? 'image' : 'gif',
+        previewBytes: sticker.previewBytes,
+      );
+      if (draft == null) {
+        Get.snackbar('Could not open sticker', 'The original media could not be downloaded. Check your connection and try again.');
+        return;
+      }
+      Get.to(() => StickerEditorView(draft: draft));
+    },
+    child: Container(
+      width: 92,
+      height: 92,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFEAE8F1))),
+      child: Image.network(sticker.imageUrl, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.sticky_note_2_outlined, color: AppTheme.purple)),
+    ),
+  );
 
   Widget _createdTile(CreationItem e) => Container(
         width: 92,
@@ -132,10 +173,52 @@ class CreateView extends GetView<CreateController> {
           border: Border.all(color: const Color(0xFFEAE8F1)),
         ),
         clipBehavior: Clip.antiAlias,
-        child: e.previewBytes != null && e.previewBytes!.isNotEmpty
-            ? Image.memory(Uint8List.fromList(e.previewBytes!), fit: BoxFit.cover)
-            : const Icon(Icons.sticky_note_2_outlined, color: AppTheme.purple),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            InkWell(
+              onTap: () => Get.to(() => StickerEditorView(draft: e, isCreated: true)),
+              child: e.previewBytes != null && e.previewBytes!.isNotEmpty
+                  ? Image.memory(Uint8List.fromList(e.previewBytes!), fit: BoxFit.cover)
+                  : const Icon(Icons.sticky_note_2_outlined, color: AppTheme.purple),
+            ),
+            Positioned(
+              top: 2,
+              right: 2,
+              child: Material(
+                color: Colors.black.withValues(alpha: 0.45),
+                shape: const CircleBorder(),
+                child: IconButton(
+                  tooltip: 'Delete sticker',
+                  iconSize: 16,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                  icon: const Icon(Icons.delete_outline_rounded, color: Colors.white),
+                  onPressed: () => _confirmDeleteCreated(e),
+                ),
+              ),
+            ),
+          ],
+        ),
       );
+
+  Future<void> _confirmDeleteCreated(CreationItem item) async {
+    final confirmed = await Get.dialog<bool>(
+      AlertDialog(
+        title: const Text('Delete sticker?'),
+        content: Text('“${item.title}” will be permanently deleted.'),
+        actions: [
+          TextButton(onPressed: () => Get.back(result: false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Get.back(result: true),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFE23C3C)),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) controller.deleteCreated(item);
+  }
 
   Widget _workspaceTile(String label, IconData icon, int count, VoidCallback tap) => _card(InkWell(
     onTap: tap, borderRadius: BorderRadius.circular(16),
@@ -160,7 +243,7 @@ class CreateView extends GetView<CreateController> {
     title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.w700, color: AppTheme.ink)),
     subtitle: Text('${item.kind} • ${item.createdAt.substring(0, 10)}', style: const TextStyle(fontSize: 12)),
     trailing: isDraft ? const Icon(Icons.edit_outlined, color: AppTheme.purple) : const Icon(Icons.sticky_note_2_outlined, color: AppTheme.purple),
-    onTap: isDraft ? () => Get.to(() => StickerEditorView(draft: item)) : null,
+    onTap: () => Get.to(() => StickerEditorView(draft: item, isCreated: !isDraft)),
   ));
 
   Widget _preview(List<int>? bytes) {

@@ -6,7 +6,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
 class CreationItem {
-  CreationItem({required this.title, required this.path, required this.kind, required this.createdAt, this.previewBytes, this.payload = const {}});
+  CreationItem({String? id, required this.title, required this.path, required this.kind, required this.createdAt, this.previewBytes, this.payload = const {}}) : id = id ?? 'sticker_${DateTime.now().microsecondsSinceEpoch}';
+  final String id;
   final String title;
   final String path;
   final String kind;
@@ -50,14 +51,70 @@ class CreateController extends GetxController {
     _toast('Sticker created successfully.');
   }
 
-  void addDraft({required String path, required String kind, String title = 'Untitled sticker', List<int>? previewBytes, Map<String, dynamic> payload = const {}}) {
-    drafts.insert(0, CreationItem(title: title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes, payload: payload));
+  void addDraft({String? id, required String path, required String kind, String title = 'Untitled sticker', List<int>? previewBytes, Map<String, dynamic> payload = const {}}) {
+    final item = CreationItem(id: id, title: title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes, payload: payload);
+    drafts.removeWhere((e) => e.id == item.id);
+    drafts.insert(0, item);
     _toast('Draft saved.');
     _persist();
   }
-  void addCreated({required String path, required String kind, String title = 'Sticker', List<int>? previewBytes}) {
-    created.insert(0, CreationItem(title: title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes));
+
+  void updateDraft({required CreationItem original, required String path, required String kind, List<int>? previewBytes, required Map<String, dynamic> payload}) {
+    final index = drafts.indexWhere((e) => e.id == original.id);
+    final updated = CreationItem(id: original.id, title: original.title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes, payload: payload);
+    if (index >= 0) drafts[index] = updated; else drafts.insert(0, updated);
+    drafts.refresh();
     _persist();
+  }
+
+  void deleteCreated(CreationItem item) {
+    created.removeWhere((e) => e.id == item.id);
+    _persist();
+    _toast('Sticker deleted.');
+  }
+
+  void addCreated({String? id, required String path, required String kind, String title = 'Sticker', List<int>? previewBytes, Map<String, dynamic> payload = const {}}) {
+    final item = CreationItem(id: id, title: title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes, payload: payload);
+    created.removeWhere((e) => e.id == item.id);
+    created.insert(0, item);
+    _persist();
+  }
+
+  void updateCreated({required CreationItem original, required String path, required String kind, List<int>? previewBytes, required Map<String, dynamic> payload}) {
+    final index = created.indexWhere((e) => e.id == original.id);
+    final updated = CreationItem(id: original.id, title: original.title, path: path, kind: kind, createdAt: DateTime.now().toIso8601String(), previewBytes: previewBytes, payload: payload);
+    if (index >= 0) created[index] = updated; else created.insert(0, updated);
+    created.refresh();
+    _persist();
+  }
+
+  Future<CreationItem?> importFetchedSticker({required String sourceUrl, required String title, required String kind, List<int>? previewBytes}) async {
+    final existing = drafts.where((item) => item.payload['sourceUrl'] == sourceUrl).toList();
+    if (existing.isNotEmpty) return existing.first;
+    try {
+      final client = HttpClient();
+      final request = await client.getUrl(Uri.parse(sourceUrl));
+      final response = await request.close();
+      if (response.statusCode < 200 || response.statusCode >= 300) { client.close(); return null; }
+      final bytes = await response.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+      client.close();
+      if (bytes.isEmpty) return null;
+      final dir = await getApplicationDocumentsDirectory();
+      final extension = kind == 'gif' ? 'gif' : 'webp';
+      final file = File('${dir.path}/imported_${DateTime.now().microsecondsSinceEpoch}.$extension');
+      await file.writeAsBytes(bytes, flush: true);
+      final item = CreationItem(
+        title: title,
+        path: file.path,
+        kind: kind,
+        createdAt: DateTime.now().toIso8601String(),
+        previewBytes: previewBytes,
+        payload: {'creationMode': kind == 'image' ? 'Regular' : 'Animated', 'mediaKind': kind, 'mediaPath': file.path, 'importedSource': true, 'sourceUrl': sourceUrl, 'bgColor': 0xFFFFFFFF, 'borderEnabled': true, 'borderColor': 0xFFB83C3C, 'borderWidth': 3.0, 'texts': [], 'images': [], 'importedSource': true},
+      );
+      drafts.insert(0, item);
+      await _persist();
+      return item;
+    } catch (_) { return null; }
   }
 
   @override
@@ -84,6 +141,7 @@ class CreateController extends GetxController {
   }
 
   Map<String, dynamic> _encode(CreationItem e) => {
+        'id': e.id,
         'title': e.title,
         'path': e.path,
         'kind': e.kind,
@@ -101,17 +159,20 @@ class CreateController extends GetxController {
       for (final item in createdList) {
         final m = Map<String, dynamic>.from(item as Map);
         created.add(CreationItem(
+          id: m['id'] as String?,
           title: m['title'] as String? ?? 'Sticker',
           path: m['path'] as String? ?? '',
           kind: m['kind'] as String? ?? 'image',
           createdAt: m['createdAt'] as String? ?? DateTime.now().toIso8601String(),
           previewBytes: m['preview'] == null ? null : base64Decode(m['preview'] as String),
+          payload: Map<String, dynamic>.from(m['payload'] as Map? ?? const {}),
         ));
       }
       final draftList = data['drafts'] as List<dynamic>? ?? [];
       for (final item in draftList) {
         final m = Map<String, dynamic>.from(item as Map);
         drafts.add(CreationItem(
+          id: m['id'] as String?,
           title: m['title'] as String? ?? 'Draft',
           path: m['path'] as String? ?? '',
           kind: m['kind'] as String? ?? 'image',
